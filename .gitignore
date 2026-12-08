@@ -1,0 +1,13 @@
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.env
+db.sqlite3
+faiss_data/
+htmlcov/
+.coverage
+*.egg-info/
+dist/
+build/
+.DS_Store
