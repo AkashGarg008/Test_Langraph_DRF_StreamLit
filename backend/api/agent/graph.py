@@ -1,9 +1,10 @@
 """
-LangGraph agent with 3-way conditional routing:
+LangGraph agent with 4-way conditional routing:
   classify_intent
-      ├── "rag"     → retrieve_docs → generate_answer → END
-      ├── "weather" → get_weather   → generate_answer → END
-      └── "general" ───────────────→ generate_answer → END
+      ├── "rag"     → retrieve_docs              → generate_answer → END
+      ├── "weather" → get_weather                → generate_answer → END
+      ├── "both"    → retrieve_docs → get_weather → generate_answer → END
+      └── "general" ──────────────────────────── → generate_answer → END
 
 LLM: langchain-anthropic ChatAnthropic
   - claude-haiku-5-5  for fast intent classification
@@ -28,7 +29,7 @@ from .vector_store import search
 class AgentState(TypedDict):
     query: str
     chat_history: list[dict]       # [{"role": "user"|"assistant", "content": "..."}]
-    intent: str                    # "rag" | "weather" | "general"
+    intent: str                    # "rag" | "weather" | "both" | "general"
     retrieved_chunks: list[dict]   # [{"text": ..., "document_title": ..., "chunk_index": ...}]
     weather_info: str
     answer: str
@@ -63,23 +64,41 @@ def _get_main_llm() -> ChatAnthropic:
     return _llm_main
 
 
+# ── Helper ─────────────────────────────────────────────────────────────────────
+
+def _text(response) -> str:
+    """Extract plain text from a ChatAnthropic response.
+    response.content can be a str or a list of content blocks."""
+    c = response.content
+    if isinstance(c, str):
+        return c
+    for block in c:
+        if isinstance(block, dict):
+            if block.get('type') == 'text':
+                return block.get('text', '')
+        elif getattr(block, 'type', None) == 'text':
+            return getattr(block, 'text', '')
+    return ''
+
+
 # ── Node: classify intent ───────────────────────────────────────────────────────
 
 def classify_node(state: AgentState) -> dict:
-    """Use a fast LLM call to classify query into rag / weather / general."""
+    """Classify into rag / weather / both / general."""
     llm = _get_fast_llm()
     prompt = f"""Classify this query into exactly one category:
-- rag: the user is asking about content in uploaded documents or stored files
-- weather: the user is asking about weather conditions for a specific location
-- general: everything else (knowledge, math, greetings, advice, etc.)
+- "rag"     — asks ONLY about content in uploaded/stored documents or files
+- "weather" — asks ONLY about current weather or temperature for a location
+- "both"    — asks about BOTH document content AND weather (e.g. address from a file + weather there)
+- "general" — everything else (knowledge, math, greetings, etc.)
 
 Query: {state['query']}
 
-Reply with exactly one word: rag, weather, or general"""
+Reply with exactly one word: rag, weather, both, or general"""
 
     response = llm.invoke([HumanMessage(content=prompt)])
-    intent = response.content.strip().lower().split()[0]
-    if intent not in ('rag', 'weather', 'general'):
+    intent = _text(response).strip().lower().split()[0] if _text(response).strip() else 'general'
+    if intent not in ('rag', 'weather', 'both', 'general'):
         intent = 'general'
     return {'intent': intent}
 
@@ -88,7 +107,7 @@ Reply with exactly one word: rag, weather, or general"""
 
 def retrieve_node(state: AgentState) -> dict:
     """Embed the query, search FAISS, fetch matching DocumentChunks from DB."""
-    from api.models import DocumentChunk  # import here to avoid circular imports at module load
+    from api.models import DocumentChunk
 
     query_vec = embed_query(state['query'])
     chunk_ids = search(query_vec, top_k=5)
@@ -106,22 +125,19 @@ def retrieve_node(state: AgentState) -> dict:
         {'document_title': c.document.title, 'chunk_index': c.chunk_index, 'text': c.chunk_text[:400]}
         for c in chunks
     ]
-
     return {'retrieved_chunks': retrieved_chunks, 'sources': sources}
 
 
-# ── Node: get weather (weather path) ───────────────────────────────────────────
+# ── Node: get weather ───────────────────────────────────────────────────────────
 
 def weather_node(state: AgentState) -> dict:
     """Extract location from query then call wttr.in for current conditions."""
-    # Step 1: extract location name
     llm = _get_fast_llm()
     loc_resp = llm.invoke([
         HumanMessage(content=f"Extract only the city or location name from: '{state['query']}'. Reply with just the location name, nothing else.")
     ])
-    location = loc_resp.content.strip().strip('"\'')
+    location = _text(loc_resp).strip().strip('"\'')
 
-    # Step 2: call wttr.in (no API key needed)
     try:
         resp = http_requests.get(
             f'https://wttr.in/{location}?format=j1',
@@ -142,34 +158,43 @@ def weather_node(state: AgentState) -> dict:
     return {'weather_info': weather_info}
 
 
+# ── Node: retrieve + weather (both path) ───────────────────────────────────────
+
+def both_node(state: AgentState) -> dict:
+    """Run RAG retrieval AND weather lookup, merge results."""
+    rag_result = retrieve_node(state)
+    weather_result = weather_node(state)
+    return {**rag_result, **weather_result}
+
+
 # ── Node: generate final answer ─────────────────────────────────────────────────
 
 def generate_node(state: AgentState) -> dict:
     """Generate the final answer using conversation history + any retrieved context."""
     llm = _get_main_llm()
 
-    # Build system prompt with context
     system_parts = ["You are a helpful, concise AI assistant."]
 
-    if state['intent'] == 'rag' and state.get('retrieved_chunks'):
+    if state.get('retrieved_chunks'):
         docs_text = '\n\n---\n\n'.join(c['text'] for c in state['retrieved_chunks'])
         system_parts.append(
-            f"Answer based on the following document excerpts:\n\n{docs_text}\n\n"
-            "If the excerpts don't contain enough information, say so clearly."
+            f"Use these document excerpts to answer questions about the uploaded content:\n\n{docs_text}"
         )
-    elif state['intent'] == 'weather' and state.get('weather_info'):
-        system_parts.append(f"Use this real-time weather data:\n{state['weather_info']}")
-    elif state['intent'] == 'rag' and not state.get('retrieved_chunks'):
+
+    if state.get('weather_info'):
         system_parts.append(
-            "No document chunks were found. Tell the user no matching documents exist "
-            "and suggest they upload and ingest documents first."
+            f"Use this real-time weather data to answer weather questions:\n{state['weather_info']}"
+        )
+
+    if state['intent'] in ('rag', 'both') and not state.get('retrieved_chunks'):
+        system_parts.append(
+            "No matching document chunks were found. Tell the user and suggest they upload and ingest documents first."
         )
 
     system = '\n\n'.join(system_parts)
 
-    # Reconstruct message list from chat history
     messages = [SystemMessage(content=system)]
-    for msg in state.get('chat_history', [])[-8:]:  # keep last 8 turns
+    for msg in state.get('chat_history', [])[-8:]:
         if msg['role'] == 'user':
             messages.append(HumanMessage(content=msg['content']))
         else:
@@ -177,13 +202,12 @@ def generate_node(state: AgentState) -> dict:
     messages.append(HumanMessage(content=state['query']))
 
     response = llm.invoke(messages)
-    return {'answer': response.content}
+    return {'answer': _text(response)}
 
 
 # ── Routing function ────────────────────────────────────────────────────────────
 
 def route_intent(state: AgentState) -> str:
-    """Return the edge label matching the detected intent."""
     return state['intent']
 
 
@@ -193,24 +217,26 @@ _builder = StateGraph(AgentState)
 
 _builder.add_node('classify', classify_node)
 _builder.add_node('retrieve', retrieve_node)
-_builder.add_node('weather', weather_node)
+_builder.add_node('weather',  weather_node)
+_builder.add_node('both',     both_node)
 _builder.add_node('generate', generate_node)
 
 _builder.set_entry_point('classify')
 
-# Conditional branching — the core multi-step decision point
 _builder.add_conditional_edges(
     'classify',
     route_intent,
     {
         'rag':     'retrieve',
         'weather': 'weather',
+        'both':    'both',
         'general': 'generate',
     },
 )
 
 _builder.add_edge('retrieve', 'generate')
 _builder.add_edge('weather',  'generate')
+_builder.add_edge('both',     'generate')
 _builder.add_edge('generate', END)
 
 graph = _builder.compile()
@@ -219,12 +245,7 @@ graph = _builder.compile()
 # ── Public API ──────────────────────────────────────────────────────────────────
 
 def run_agent(query: str, chat_history: list[dict]) -> dict:
-    """
-    Run the agent and return a dict with:
-      - answer (str)
-      - intent (str)
-      - sources (list[dict])
-    """
+    """Run the agent. Returns answer, intent, sources."""
     initial_state: AgentState = {
         'query': query,
         'chat_history': chat_history,

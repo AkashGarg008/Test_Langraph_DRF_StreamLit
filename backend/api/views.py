@@ -174,7 +174,12 @@ def chat(request):
     Message.objects.create(conversation=conversation, role='user', content=query)
 
     # Run the LangGraph agent
-    result = run_agent(query=query, chat_history=chat_history)
+    try:
+        result = run_agent(query=query, chat_history=chat_history)
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        return Response({'error': f'Agent error: {exc}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
     # Save assistant message
     assistant_msg = Message.objects.create(

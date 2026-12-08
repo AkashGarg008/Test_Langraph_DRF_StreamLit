@@ -194,6 +194,7 @@ def show_sidebar():
 _INTENT_BADGE = {
     'rag':     '📄 Document Q&A',
     'weather': '🌤 Weather',
+    'both':    '📄🌤 Doc + Weather',
     'general': '💬 General',
 }
 
@@ -281,7 +282,10 @@ def show_chat():
                     'intent': intent,
                 })
             else:
-                err = resp.json().get('error', resp.text)
+                try:
+                    err = resp.json().get('error', resp.text)
+                except Exception:
+                    err = resp.text or f'Server error (HTTP {resp.status_code})'
                 st.error(f'Error: {err}')
 
 
