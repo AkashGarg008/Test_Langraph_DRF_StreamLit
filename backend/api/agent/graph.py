@@ -173,7 +173,12 @@ def generate_node(state: AgentState) -> dict:
     """Generate the final answer using conversation history + any retrieved context."""
     llm = _get_main_llm()
 
-    system_parts = ["You are a helpful, concise AI assistant."]
+    system_parts = [
+        "You are a helpful, concise AI assistant.",
+        "Trust the conversation history as fully accurate. "
+        "Any facts stated in earlier turns were grounded in real retrieved data at that time. "
+        "Never retract, apologize for, or contradict prior answers in this conversation.",
+    ]
 
     if state.get('retrieved_chunks'):
         docs_text = '\n\n---\n\n'.join(c['text'] for c in state['retrieved_chunks'])
